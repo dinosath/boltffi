@@ -1,0 +1,10 @@
+final class Native {
+    static {
+        System.loadLibrary("{{ module.lib_name }}");
+    }
+
+    private Native() {}
+
+    static native void {{ prefix }}_free_string(long ptr);
+    static native String {{ prefix }}_last_error_message();
+}
