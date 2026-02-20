@@ -2,8 +2,8 @@ use std::path::{Path, PathBuf};
 
 use crate::config::{
     AndroidConfig, AndroidKotlinConfig, AndroidPackConfig, AppleConfig, AppleSwiftConfig, Config,
-    ErrorStyle, FactoryStyle, HeaderConfig, PackageConfig, SpmConfig, TargetsConfig, WasmConfig,
-    XcframeworkConfig,
+    ErrorStyle, FactoryStyle, HeaderConfig, MavenConfig, PackageConfig, SpmConfig, TargetsConfig,
+    WasmConfig, XcframeworkConfig,
 };
 use crate::error::Result;
 
@@ -116,11 +116,16 @@ fn create_default_config(package_name: &str) -> Config {
                     error_style: ErrorStyle::default(),
                     factory_style: FactoryStyle::default(),
                     type_mappings: Default::default(),
+                    java_backend: None,
                 },
                 header: HeaderConfig { output: None },
-                pack: AndroidPackConfig { output: None },
+                pack: AndroidPackConfig {
+                    output: None,
+                    java_maven_output: None,
+                },
             },
             wasm: WasmConfig::default(),
+            maven: MavenConfig::default(),
         },
     }
 }

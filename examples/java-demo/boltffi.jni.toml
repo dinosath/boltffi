@@ -1,0 +1,14 @@
+[package]
+name = "java-demo"
+
+[targets.android]
+enabled = true
+
+[targets.android.kotlin]
+package = "com.example.javademo"
+module_name = "JavaDemo"
+library_name = "javademo"
+java_backend = "jni"
+
+[targets.android.pack]
+java_maven_output = "dist/java"

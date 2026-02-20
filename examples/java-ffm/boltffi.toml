@@ -1,0 +1,8 @@
+[package]
+name = "java-ffm"
+
+[targets.maven.pack]
+java_maven_output = "dist/java"
+# Bundle the compiled native library inside src/main/resources/native/<platform>/
+# so it is packaged into the JAR and loaded at runtime via NativeLoader.
+bundle_native = true

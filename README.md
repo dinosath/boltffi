@@ -96,6 +96,7 @@ The generated bindings use each language's idioms. Swift gets async/await. Kotli
 |----------|--------------|
 | Swift    | Full support |
 | Kotlin   | Full support |
+| Java     | Beta support |
 | WASM/TypeScript | Full support |
 | Python   | Planned      |
 | C#       | Planned      |

@@ -2,8 +2,9 @@ use std::path::PathBuf;
 
 use boltffi_bindgen::render::typescript::{TypeScriptEmitter, TypeScriptLowerer};
 use boltffi_bindgen::{
-    CHeaderGenerator, FactoryStyle, KotlinOptions, TypeConversion as BindgenTypeConversion,
-    TypeMapping as BindgenTypeMapping, TypeMappings, ir, render, scan_crate,
+    CHeaderGenerator, FactoryStyle, JavaApiStyle, JavaBackend, JavaOptions, KotlinOptions, 
+    TypeConversion as BindgenTypeConversion, TypeMapping as BindgenTypeMapping, TypeMappings, 
+    ir, render, scan_crate,
 };
 
 use crate::config::{
@@ -15,6 +16,7 @@ use crate::error::{CliError, Result};
 pub enum GenerateTarget {
     Swift,
     Kotlin,
+    Java,
     Header,
     Typescript,
     All,
@@ -29,6 +31,7 @@ pub fn run_generate_with_output(config: &Config, options: GenerateOptions) -> Re
     match options.target {
         GenerateTarget::Swift => generate_swift(config, options.output),
         GenerateTarget::Kotlin => generate_kotlin(config, options.output),
+        GenerateTarget::Java => generate_java(config, options.output),
         GenerateTarget::Header => generate_header(config, options.output),
         GenerateTarget::Typescript => generate_typescript(config, options.output),
         GenerateTarget::All => {
@@ -207,6 +210,199 @@ fn generate_kotlin(config: &Config, output: Option<PathBuf>) -> Result<()> {
         path: jni_path.clone(),
         source,
     })?;
+
+    Ok(())
+}
+
+fn generate_java(config: &Config, output: Option<PathBuf>) -> Result<()> {
+    if !config.is_android_enabled() {
+        return Err(CliError::CommandFailed {
+            command: "targets.android.enabled = false".to_string(),
+            status: None,
+        });
+    }
+
+    let package_name = config.android_kotlin_package(); // Reuse the same package config
+    let package_path = package_name.replace('.', "/");
+
+    let output_dir = output.unwrap_or_else(|| config.android_kotlin_output());
+    let java_dir = output_dir.join(&package_path);
+    let jni_dir = output_dir.join("jni");
+
+    std::fs::create_dir_all(&java_dir).map_err(|source| CliError::CreateDirectoryFailed {
+        path: java_dir.clone(),
+        source,
+    })?;
+    std::fs::create_dir_all(&jni_dir).map_err(|source| CliError::CreateDirectoryFailed {
+        path: jni_dir.clone(),
+        source,
+    })?;
+
+    let crate_dir = std::env::current_dir()
+        .and_then(|p| p.canonicalize())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let crate_name = config.library_name();
+
+    let mut module = scan_crate(&crate_dir, crate_name).map_err(|e| CliError::CommandFailed {
+        command: format!("scan_crate: {}", e),
+        status: None,
+    })?;
+
+    let factory_style = match config.android_kotlin_factory_style() {
+        ConfigFactoryStyle::Constructors => boltffi_bindgen::JavaFactoryStyle::Constructors,
+        ConfigFactoryStyle::CompanionMethods => boltffi_bindgen::JavaFactoryStyle::StaticMethods,
+    };
+    let module_name = config.android_kotlin_module_name();
+    
+    // Determine backend (default to FFM for modern Java)
+    let backend = config.android_java_backend()
+        .unwrap_or(JavaBackend::FFM);
+    
+    let java_options = JavaOptions {
+        factory_style,
+        api_style: JavaApiStyle::ModuleClass,
+        module_class_name: Some(module_name.clone()),
+        library_name: config
+            .android_kotlin_library_name()
+            .map(|name| name.to_string()),
+        backend,
+    };
+
+    let type_mappings = convert_type_mappings(config.kotlin_type_mappings());
+
+    let contract = ir::build_contract(&mut module);
+    let abi_contract = ir::Lowerer::new(&contract).to_abi_contract();
+
+    let java_module = render::java::JavaLowerer::new(
+        &contract,
+        &abi_contract,
+        package_name.clone(),
+        module_name.clone(),
+        java_options,
+    )
+    .with_type_mappings(type_mappings)
+    .lower();
+    let java_code = render::java::JavaEmitter::emit(&java_module);
+    let java_path = java_dir.join(format!("{}.java", module_name));
+    std::fs::write(&java_path, &java_code).map_err(|source| CliError::WriteFailed {
+        path: java_path.clone(),
+        source,
+    })?;
+
+    // Write NativeLoader.java alongside the module.
+    let native_loader_code = render::java::render_native_loader(&package_name);
+    let native_loader_path = java_dir.join("NativeLoader.java");
+    std::fs::write(&native_loader_path, &native_loader_code).map_err(|source| CliError::WriteFailed {
+        path: native_loader_path.clone(),
+        source,
+    })?;
+
+    // Generate JNI glue only for JNI backend, not needed for FFM
+    if matches!(backend, JavaBackend::JNI) {
+        let jni_module =
+            render::jni::JniLowerer::new(&contract, &abi_contract, package_name, module_name).lower();
+        let jni_code = render::jni::JniEmitter::emit(&jni_module);
+        let jni_path = jni_dir.join("jni_glue.c");
+        std::fs::write(&jni_path, &jni_code).map_err(|source| CliError::WriteFailed {
+            path: jni_path.clone(),
+            source,
+        })?;
+    }
+
+    Ok(())
+}
+
+/// Generates Java bindings using `[targets.maven]` config exclusively.
+/// Called by `pack maven` so that the maven target is self-contained and
+/// does not depend on `[targets.android]` being configured.
+pub fn generate_java_for_maven(config: &Config, output: Option<PathBuf>) -> Result<()> {
+    if !config.is_maven_enabled() {
+        return Err(CliError::CommandFailed {
+            command: "targets.maven.enabled = false".to_string(),
+            status: None,
+        });
+    }
+
+    let package_name = config.maven_package();
+    let package_path = package_name.replace('.', "/");
+
+    let output_dir = output.unwrap_or_else(|| config.maven_java_maven_output().join("src/main/java"));
+    let java_dir = output_dir.join(&package_path);
+    let jni_dir = output_dir.join("jni");
+
+    std::fs::create_dir_all(&java_dir).map_err(|source| CliError::CreateDirectoryFailed {
+        path: java_dir.clone(),
+        source,
+    })?;
+    std::fs::create_dir_all(&jni_dir).map_err(|source| CliError::CreateDirectoryFailed {
+        path: jni_dir.clone(),
+        source,
+    })?;
+
+    let crate_dir = std::env::current_dir()
+        .and_then(|p| p.canonicalize())
+        .unwrap_or_else(|_| PathBuf::from("."));
+    let crate_name = config.library_name();
+
+    let mut module = scan_crate(&crate_dir, crate_name).map_err(|e| CliError::CommandFailed {
+        command: format!("scan_crate: {}", e),
+        status: None,
+    })?;
+
+    let module_name = config.maven_module_name();
+    let backend = config.maven_java_backend().unwrap_or(JavaBackend::FFM);
+
+    let java_options = JavaOptions {
+        factory_style: boltffi_bindgen::JavaFactoryStyle::Constructors,
+        api_style: JavaApiStyle::ModuleClass,
+        module_class_name: Some(module_name.clone()),
+        // Prefer the explicit library_name from config; otherwise derive it from the
+        // Rust crate name (hyphens → underscores) so that NativeLoader.load() uses
+        // the same base name that `cargo build` produces (e.g. "java_ffm" → libjava_ffm.dylib).
+        library_name: config.maven_library_name()
+            .map(|s| s.to_string())
+            .or_else(|| Some(config.library_name().replace('-', "_"))),
+        backend,
+    };
+
+    let contract = ir::build_contract(&mut module);
+    let abi_contract = ir::Lowerer::new(&contract).to_abi_contract();
+
+    let java_module = render::java::JavaLowerer::new(
+        &contract,
+        &abi_contract,
+        package_name.clone(),
+        module_name.clone(),
+        java_options,
+    )
+    .lower();
+    let java_code = render::java::JavaEmitter::emit(&java_module);
+    let java_path = java_dir.join(format!("{}.java", module_name));
+    std::fs::write(&java_path, &java_code).map_err(|source| CliError::WriteFailed {
+        path: java_path.clone(),
+        source,
+    })?;
+
+    // Write NativeLoader.java alongside the module — it handles resource-bundled
+    // library extraction with a graceful fallback to System.loadLibrary().
+    let native_loader_code = render::java::render_native_loader(&package_name);
+    let native_loader_path = java_dir.join("NativeLoader.java");
+    std::fs::write(&native_loader_path, &native_loader_code).map_err(|source| CliError::WriteFailed {
+        path: native_loader_path.clone(),
+        source,
+    })?;
+
+    // Generate JNI glue only for JNI backend
+    if matches!(backend, JavaBackend::JNI) {
+        let jni_module =
+            render::jni::JniLowerer::new(&contract, &abi_contract, package_name, module_name).lower();
+        let jni_code = render::jni::JniEmitter::emit(&jni_module);
+        let jni_path = jni_dir.join("jni_glue.c");
+        std::fs::write(&jni_path, &jni_code).map_err(|source| CliError::WriteFailed {
+            path: jni_path.clone(),
+            source,
+        })?;
+    }
 
     Ok(())
 }

@@ -1,14 +1,18 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use boltffi_bindgen::JavaBackend;
+
 use crate::build::{BuildOptions, Builder, OutputCallback, all_successful, failed_targets};
-use crate::commands::generate::{GenerateOptions, GenerateTarget, run_generate_with_output};
+use crate::commands::generate::{GenerateOptions, GenerateTarget, generate_java_for_maven, run_generate_with_output};
 use crate::config::{
     Config, SpmDistribution, SpmLayout, WasmNpmTarget, WasmOptimizeLevel, WasmOptimizeOnMissing,
     WasmProfile,
 };
 use crate::error::{CliError, Result};
-use crate::pack::{AndroidPackager, SpmPackageGenerator, XcframeworkBuilder, compute_checksum};
+use crate::pack::{
+    AndroidPackager, JavaMavenPackager, SpmPackageGenerator, XcframeworkBuilder, compute_checksum,
+};
 use crate::reporter::{Reporter, Step};
 use crate::target::{BuiltLibrary, Platform};
 
@@ -16,6 +20,7 @@ pub enum PackCommand {
     All(PackAllOptions),
     Apple(PackAppleOptions),
     Android(PackAndroidOptions),
+    Maven(PackMavenOptions),
     Wasm(PackWasmOptions),
 }
 
@@ -41,6 +46,12 @@ pub struct PackAndroidOptions {
     pub no_build: bool,
 }
 
+pub struct PackMavenOptions {
+    pub release: bool,
+    pub regenerate: bool,
+    pub no_build: bool,
+}
+
 pub struct PackWasmOptions {
     pub release: bool,
     pub regenerate: bool,
@@ -52,6 +63,7 @@ pub fn run_pack(config: &Config, command: PackCommand, reporter: &Reporter) -> R
         PackCommand::All(options) => pack_all(config, options, reporter),
         PackCommand::Apple(options) => pack_apple(config, options, reporter),
         PackCommand::Android(options) => pack_android(config, options, reporter),
+        PackCommand::Maven(options) => pack_java(config, options, reporter),
         PackCommand::Wasm(options) => pack_wasm(config, options, reporter),
     }
 }
@@ -87,6 +99,16 @@ fn pack_all(config: &Config, options: PackAllOptions, reporter: &Reporter) -> Re
             reporter,
         )?;
         packed_any = true;
+
+        pack_java(
+            config,
+            PackMavenOptions {
+                release: options.release,
+                regenerate: options.regenerate,
+                no_build: options.no_build,
+            },
+            reporter,
+        )?;
     }
 
     if config.is_wasm_enabled() {
@@ -392,6 +414,143 @@ fn pack_android(config: &Config, options: PackAndroidOptions, reporter: &Reporte
     Ok(())
 }
 
+fn pack_java(config: &Config, options: PackMavenOptions, reporter: &Reporter) -> Result<()> {
+    if !config.is_maven_enabled() {
+        return Err(CliError::CommandFailed {
+            command: "targets.maven.enabled = false".to_string(),
+            status: None,
+        });
+    }
+
+    reporter.section("☕", "Packing Java Maven");
+
+    let output_root = config.maven_java_maven_output();
+    let java_src_dir = output_root.join("src").join("main").join("java");
+    let c_src_dir = output_root.join("src").join("main").join("c");
+    let resources_dir = output_root.join("src").join("main").join("resources");
+
+    // Collect the explicit target triples (if any) from config.
+    let explicit_targets: Option<Vec<String>> =
+        config.maven_native_targets().map(|s| s.to_vec());
+
+    // Build native libraries.
+    if !options.no_build {
+        match &explicit_targets {
+            None => {
+                let step = reporter.step("Building host library");
+                build_java_native_target(config, None, options.release, &step)?;
+                step.finish_success();
+            }
+            Some(targets) => {
+                for triple in targets {
+                    let step = reporter.step(&format!("Building library [{}]", triple));
+                    build_java_native_target(config, Some(triple), options.release, &step)?;
+                    step.finish_success();
+                }
+            }
+        }
+    }
+
+    // Bundle each native library into src/main/resources/native/<platform>/.
+    if config.maven_bundle_native() {
+        let step = reporter.step("Bundling native libraries into resources");
+        match &explicit_targets {
+            None => {
+                // Host build — detect the host triple to derive the resource path.
+                match get_host_triple() {
+                    Some(host_triple) => {
+                        copy_native_lib_to_resources(
+                            config.library_name(),
+                            None,
+                            &host_triple,
+                            options.release,
+                            &resources_dir,
+                        )?;
+                    }
+                    None => {
+                        if step.is_verbose() {
+                            println!(
+                                "      warning: could not detect host triple; \
+                                 skipping native lib bundling"
+                            );
+                        }
+                    }
+                }
+            }
+            Some(targets) => {
+                for triple in targets {
+                    copy_native_lib_to_resources(
+                        config.library_name(),
+                        Some(triple),
+                        triple,
+                        options.release,
+                        &resources_dir,
+                    )?;
+                }
+            }
+        }
+        step.finish_success();
+    }
+
+    if options.regenerate {
+        let step = reporter.step("Generating Java bindings");
+        generate_java_for_maven(config, Some(java_src_dir.clone()))?;
+        step.finish_success();
+
+        let step = reporter.step("Generating C header");
+        run_generate_with_output(
+            config,
+            GenerateOptions {
+                target: GenerateTarget::Header,
+                output: Some(c_src_dir.clone()),
+            },
+        )?;
+        step.finish_success();
+    }
+
+    let backend = config.maven_java_backend().unwrap_or(JavaBackend::FFM);
+    let packager = JavaMavenPackager::new(config, backend);
+    let step = reporter.step("Packaging Maven module");
+    packager.package()?;
+    move_jni_glue(&java_src_dir, &c_src_dir)?;
+    step.finish_success();
+
+    Ok(())
+}
+
+fn move_jni_glue(java_src_dir: &Path, c_src_dir: &Path) -> Result<()> {
+    let jni_dir = java_src_dir.join("jni");
+    let jni_glue_path = jni_dir.join("jni_glue.c");
+
+    if jni_glue_path.exists() {
+        std::fs::create_dir_all(c_src_dir).map_err(|source| CliError::CreateDirectoryFailed {
+            path: c_src_dir.to_path_buf(),
+            source,
+        })?;
+
+        let dest_path = c_src_dir.join("jni_glue.c");
+        std::fs::rename(&jni_glue_path, &dest_path).map_err(|source| CliError::WriteFailed {
+            path: dest_path.clone(),
+            source,
+        })?;
+    }
+
+    if jni_dir.exists() {
+        let mut entries = std::fs::read_dir(&jni_dir).map_err(|source| CliError::ReadFailed {
+            path: jni_dir.clone(),
+            source,
+        })?;
+        if entries.next().is_none() {
+            std::fs::remove_dir(&jni_dir).map_err(|source| CliError::WriteFailed {
+                path: jni_dir.clone(),
+                source,
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
 fn build_apple_targets(config: &Config, release: bool, step: &Step) -> Result<()> {
     let on_output: Option<OutputCallback> = if step.is_verbose() {
         Some(Box::new(|line: &str| {
@@ -467,6 +626,128 @@ fn build_android_targets(config: &Config, release: bool, step: &Step) -> Result<
     let failed = failed_targets(&results);
     Err(CliError::BuildFailed { targets: failed })
 }
+
+/// Builds the native library for a specific target triple (or the host if `target` is `None`).
+fn build_java_native_target(
+    config: &Config,
+    target: Option<&str>,
+    release: bool,
+    step: &Step,
+) -> Result<()> {
+    let mut command = Command::new("cargo");
+    command.arg("build");
+
+    if let Some(triple) = target {
+        command.arg("--target").arg(triple);
+    }
+    if release {
+        command.arg("--release");
+    }
+    command.arg("-p").arg(config.library_name());
+
+    if step.is_verbose() {
+        println!("      {:?}", command);
+    }
+
+    let status = command.status().map_err(|_| CliError::CommandFailed {
+        command: "cargo build".to_string(),
+        status: None,
+    })?;
+
+    if status.success() {
+        Ok(())
+    } else {
+        Err(CliError::CommandFailed {
+            command: "cargo build".to_string(),
+            status: status.code(),
+        })
+    }
+}
+
+/// Queries `rustc -vV` to determine the current host target triple.
+fn get_host_triple() -> Option<String> {
+    let output = Command::new("rustc").args(["-vV"]).output().ok()?;
+    let stdout = String::from_utf8(output.stdout).ok()?;
+    stdout
+        .lines()
+        .find(|l| l.starts_with("host:"))
+        .and_then(|l| l.split_once(':'))
+        .map(|(_, v)| v.trim().to_string())
+}
+
+/// Maps a Rust target triple to the platform directory key used inside
+/// `src/main/resources/native/`, e.g. `aarch64-apple-darwin` → `darwin-aarch64`.
+fn triple_to_platform_dir(triple: &str) -> String {
+    let arch = if triple.starts_with("aarch64") {
+        "aarch64"
+    } else if triple.starts_with("x86_64") || triple.starts_with("x86") {
+        "x86_64"
+    } else {
+        "universal"
+    };
+    if triple.contains("apple") || triple.contains("darwin") {
+        format!("darwin-{}", arch)
+    } else if triple.contains("linux") {
+        format!("linux-{}", arch)
+    } else if triple.contains("windows") {
+        format!("windows-{}", arch)
+    } else {
+        format!("{}-{}", triple, arch)
+    }
+}
+
+/// Returns the platform-specific filename for a native library, e.g.
+/// `libfoo.dylib` on macOS, `libfoo.so` on Linux, `foo.dll` on Windows.
+/// Hyphens in `lib_name` are replaced with underscores to match Rust's output convention.
+fn native_lib_filename(lib_name: &str, triple: &str) -> String {
+    // Rust replaces hyphens with underscores when naming the output file.
+    let normalized = lib_name.replace('-', "_");
+    if triple.contains("windows") {
+        format!("{}.dll", normalized)
+    } else if triple.contains("apple") || triple.contains("darwin") {
+        format!("lib{}.dylib", normalized)
+    } else {
+        format!("lib{}.so", normalized)
+    }
+}
+
+/// Copies a freshly-built native library into
+/// `<resources_dir>/native/<platform>/<filename>`.
+///
+/// * `explicit_target` — the `--target` triple used during `cargo build` (`None` = host)
+/// * `actual_triple`   — the canonical triple for filename/platform-dir derivation
+fn copy_native_lib_to_resources(
+    lib_name: &str,
+    explicit_target: Option<&str>,
+    actual_triple: &str,
+    release: bool,
+    resources_dir: &Path,
+) -> Result<()> {
+    let platform_dir = triple_to_platform_dir(actual_triple);
+    let filename = native_lib_filename(lib_name, actual_triple);
+    let profile = if release { "release" } else { "debug" };
+
+    let src_path = if let Some(triple) = explicit_target {
+        PathBuf::from("target").join(triple).join(profile).join(&filename)
+    } else {
+        PathBuf::from("target").join(profile).join(&filename)
+    };
+
+    let dest_dir = resources_dir.join("native").join(&platform_dir);
+    std::fs::create_dir_all(&dest_dir).map_err(|source| CliError::CreateDirectoryFailed {
+        path: dest_dir.clone(),
+        source,
+    })?;
+
+    let dest_path = dest_dir.join(&filename);
+    std::fs::copy(&src_path, &dest_path).map_err(|source| CliError::WriteFailed {
+        path: dest_path.clone(),
+        source,
+    })?;
+
+    Ok(())
+}
+
 
 fn build_wasm_target(config: &Config, profile: WasmProfile, step: &Step) -> Result<()> {
     let on_output: Option<OutputCallback> = if step.is_verbose() {
@@ -828,4 +1109,169 @@ fn detect_version() -> Option<String> {
                         .map(|s| s.trim().trim_matches('"').to_string())
                 })
         })
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use tempfile::tempdir;
+
+    use super::*;
+    use crate::reporter::Verbosity;
+
+    struct DirGuard {
+        original: PathBuf,
+    }
+
+    impl DirGuard {
+        fn new(path: &Path) -> Self {
+            let original = std::env::current_dir().expect("current dir");
+            std::env::set_current_dir(path).expect("set current dir");
+            Self { original }
+        }
+    }
+
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::env::set_current_dir(&self.original);
+        }
+    }
+
+    fn write_test_crate(root: &Path) {
+        let src_dir = root.join("src");
+        std::fs::create_dir_all(&src_dir).expect("create src dir");
+        let lib_rs = src_dir.join("lib.rs");
+        std::fs::write(
+            &lib_rs,
+            "#[export]\npub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+        )
+        .expect("write lib.rs");
+    }
+
+    fn escape_path_for_toml(path: &Path) -> String {
+        path.to_string_lossy().replace('\\', "\\\\")
+    }
+
+    fn config_for_java_pack(output_dir: &Path, backend: &str) -> Config {
+        let output = escape_path_for_toml(output_dir);
+        let toml = format!(
+            r#"
+[package]
+name = "testlib"
+version = "0.1.0"
+description = "Test library"
+
+[targets.android]
+enabled = true
+
+[targets.android.pack]
+java_maven_output = "{output}"
+
+[targets.android.kotlin]
+package = "com.example.test"
+module_name = "TestLib"
+java_backend = "{backend}"
+"#
+        );
+        let config: Config = toml::from_str(&toml).expect("toml parse failed");
+        config.validate().expect("config validation failed");
+        config
+    }
+
+    #[test]
+    fn pack_java_maven_jni() {
+        let temp = tempdir().expect("temp dir");
+        write_test_crate(temp.path());
+        let _guard = DirGuard::new(temp.path());
+
+        let output_dir = temp.path().join("out-jni");
+        let config = config_for_java_pack(&output_dir, "jni");
+        let reporter = Reporter::new(Verbosity::Quiet);
+
+        let options = PackMavenOptions {
+            release: false,
+            regenerate: true,
+            no_build: true,
+        };
+
+        pack_java(&config, options, &reporter).expect("pack java jni");
+
+        let java_path = output_dir
+            .join("src")
+            .join("main")
+            .join("java")
+            .join("com")
+            .join("example")
+            .join("test")
+            .join("TestLib.java");
+        let pom_path = output_dir.join("pom.xml");
+        let header_path = output_dir
+            .join("src")
+            .join("main")
+            .join("c")
+            .join("testlib.h");
+        let jni_glue_path = output_dir
+            .join("src")
+            .join("main")
+            .join("c")
+            .join("jni_glue.c");
+
+        assert!(java_path.exists());
+        assert!(pom_path.exists());
+        assert!(header_path.exists());
+        assert!(jni_glue_path.exists());
+
+        let pom = std::fs::read_to_string(pom_path).expect("read pom");
+        assert!(pom.contains("<maven.compiler.release>17</maven.compiler.release>"));
+        assert!(pom.contains("<groupId>com.example.test</groupId>"));
+    }
+
+    #[test]
+    fn pack_java_maven_ffm() {
+        let temp = tempdir().expect("temp dir");
+        write_test_crate(temp.path());
+        let _guard = DirGuard::new(temp.path());
+
+        let output_dir = temp.path().join("out-ffm");
+        let config = config_for_java_pack(&output_dir, "ffm");
+        let reporter = Reporter::new(Verbosity::Quiet);
+
+        let options = PackMavenOptions {
+            release: false,
+            regenerate: true,
+            no_build: true,
+        };
+
+        pack_java(&config, options, &reporter).expect("pack java ffm");
+
+        let java_path = output_dir
+            .join("src")
+            .join("main")
+            .join("java")
+            .join("com")
+            .join("example")
+            .join("test")
+            .join("TestLib.java");
+        let pom_path = output_dir.join("pom.xml");
+        let header_path = output_dir
+            .join("src")
+            .join("main")
+            .join("c")
+            .join("testlib.h");
+        let jni_glue_path = output_dir
+            .join("src")
+            .join("main")
+            .join("c")
+            .join("jni_glue.c");
+
+        assert!(java_path.exists());
+        assert!(pom_path.exists());
+        assert!(header_path.exists());
+        assert!(!jni_glue_path.exists());
+
+        let pom = std::fs::read_to_string(pom_path).expect("read pom");
+        assert!(pom.contains("<maven.compiler.release>22</maven.compiler.release>"));
+        assert!(pom.contains("<groupId>com.example.test</groupId>"));
+    }
 }

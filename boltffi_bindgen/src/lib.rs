@@ -14,6 +14,7 @@ pub use model::{
 };
 
 pub use boltffi_ffi_rules::naming::ffi_prefix;
+pub use render::java::{FactoryStyle as JavaFactoryStyle, JavaApiStyle, JavaBackend, JavaOptions};
 pub use render::kotlin::{FactoryStyle, KotlinApiStyle, KotlinOptions};
 pub use render::{Renderer, TypeConversion, TypeMapping, TypeMappings, swift::SwiftLowerer};
 pub use scan::{SourceScanner, scan_crate};

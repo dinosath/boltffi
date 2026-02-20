@@ -17,7 +17,8 @@ use commands::doctor::DoctorOptions;
 use commands::generate::{GenerateOptions, GenerateTarget, run_generate_with_output};
 use commands::init::InitOptions;
 use commands::pack::{
-    PackAllOptions, PackAndroidOptions, PackAppleOptions, PackCommand, PackWasmOptions,
+    PackAllOptions, PackAndroidOptions, PackAppleOptions, PackCommand, PackMavenOptions,
+    PackWasmOptions,
 };
 use commands::verify::VerifyOptions;
 use commands::{run_build, run_check, run_doctor, run_init, run_pack, run_verify};
@@ -113,7 +114,7 @@ enum Commands {
 
     #[command(
         about = "Package platform artifacts (xcframework/SPM/jniLibs/npm)",
-        long_about = "Package platform artifacts.\n\nExamples:\n  boltffi pack apple\n  boltffi pack apple --layout bundled\n  boltffi pack android --release\n  boltffi pack wasm --release\n"
+        long_about = "Package platform artifacts.\n\nExamples:\n  boltffi pack apple\n  boltffi pack apple --layout bundled\n  boltffi pack android --release\n  boltffi pack maven --release\n  boltffi pack wasm --release\n"
     )]
     Pack {
         #[command(subcommand)]
@@ -141,6 +142,8 @@ enum GenerateTargetArg {
     Swift,
     #[value(help = "Generate Kotlin bindings + JNI glue")]
     Kotlin,
+    #[value(help = "Generate Java bindings + JNI glue")]
+    Java,
     #[value(help = "Generate C header")]
     Header,
     #[value(help = "Generate TypeScript bindings for WASM")]
@@ -207,6 +210,21 @@ enum PackTargetArg {
         long_about = "Build + package Android artifacts.\n\nOutputs:\n  - Kotlin/JNI: {targets.android.kotlin.output}\n  - jniLibs:    {targets.android.pack.output}\n"
     )]
     Android {
+        #[arg(long)]
+        release: bool,
+
+        #[arg(long, default_value = "true")]
+        regenerate: bool,
+
+        #[arg(long)]
+        no_build: bool,
+    },
+
+    #[command(
+        about = "Package plain Java Maven module",
+        long_about = "Package plain Java Maven module.\n\nOutputs:\n  - pom.xml:   {targets.android.pack.java_maven_output}/pom.xml\n  - sources:   {targets.android.pack.java_maven_output}/src/main/java\n  - headers:   {targets.android.pack.java_maven_output}/src/main/c\n"
+    )]
+    Maven {
         #[arg(long)]
         release: bool,
 
@@ -333,6 +351,7 @@ fn execute_command(command: Commands, reporter: &reporter::Reporter) -> Result<(
                     .map(|t| match t {
                         GenerateTargetArg::Swift => GenerateTarget::Swift,
                         GenerateTargetArg::Kotlin => GenerateTarget::Kotlin,
+                        GenerateTargetArg::Java => GenerateTarget::Java,
                         GenerateTargetArg::Header => GenerateTarget::Header,
                         GenerateTargetArg::Typescript => GenerateTarget::Typescript,
                         GenerateTargetArg::All => GenerateTarget::All,
@@ -397,6 +416,15 @@ fn execute_command(command: Commands, reporter: &reporter::Reporter) -> Result<(
                     regenerate,
                     no_build,
                 } => PackCommand::Android(PackAndroidOptions {
+                    release,
+                    regenerate,
+                    no_build,
+                }),
+                PackTargetArg::Maven {
+                    release,
+                    regenerate,
+                    no_build,
+                } => PackCommand::Maven(PackMavenOptions {
                     release,
                     regenerate,
                     no_build,

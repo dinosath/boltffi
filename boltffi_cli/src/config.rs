@@ -29,6 +29,8 @@ pub struct TargetsConfig {
     pub android: AndroidConfig,
     #[serde(default)]
     pub wasm: WasmConfig,
+    #[serde(default)]
+    pub maven: MavenConfig,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -87,6 +89,16 @@ pub struct AndroidKotlinConfig {
     pub factory_style: FactoryStyle,
     #[serde(default)]
     pub type_mappings: HashMap<String, TypeMapping>,
+    #[serde(default)]
+    pub java_backend: Option<JavaBackendConfig>,
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum JavaBackendConfig {
+    JNI,
+    #[default]
+    FFM,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -170,6 +182,52 @@ pub struct SpmConfig {
 #[derive(Debug, Deserialize, Serialize, Clone, Default)]
 pub struct AndroidPackConfig {
     pub output: Option<PathBuf>,
+    pub java_maven_output: Option<PathBuf>,
+}
+
+/// Standalone Maven/Java target config (`[targets.maven]` in boltffi.toml).
+/// Used exclusively by `boltffi pack maven` — does NOT inherit from `[targets.android]`.
+#[derive(Debug, Deserialize, Serialize, Clone)]
+pub struct MavenConfig {
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+    /// Java package name, e.g. `com.example.mylib`. Defaults to `com.example.<package_name>`.
+    pub package: Option<String>,
+    /// Public Java class name for the bindings module. Defaults to PascalCase of package name.
+    pub module_name: Option<String>,
+    /// Native library name passed to `System.loadLibrary()`. Defaults to package name.
+    pub library_name: Option<String>,
+    /// Java FFI backend: `"ffm"` (Java 22+, default) or `"jni"` (Java 17+).
+    #[serde(default)]
+    pub java_backend: Option<JavaBackendConfig>,
+    #[serde(default)]
+    pub pack: MavenPackConfig,
+}
+
+impl Default for MavenConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            package: None,
+            module_name: None,
+            library_name: None,
+            java_backend: None,
+            pack: MavenPackConfig::default(),
+        }
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, Clone, Default)]
+pub struct MavenPackConfig {
+    /// Root directory for the generated Maven module. Defaults to `dist/java`.
+    pub java_maven_output: Option<PathBuf>,
+    /// Rust target triples to cross-compile and bundle in the JAR.
+    /// e.g. `["x86_64-apple-darwin", "aarch64-apple-darwin", "x86_64-unknown-linux-gnu"]`.
+    /// When absent, only the host target is built.
+    pub native_targets: Option<Vec<String>>,
+    /// Whether to bundle the native library inside `src/main/resources/native/<platform>/`.
+    /// Defaults to `true`. Set to `false` to skip bundling (user provides the lib externally).
+    pub bundle_native: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone, Copy, PartialEq, Eq, Default)]
@@ -562,6 +620,13 @@ impl Config {
         self.targets.android.kotlin.factory_style
     }
 
+    pub fn android_java_backend(&self) -> Option<boltffi_bindgen::JavaBackend> {
+        self.targets.android.kotlin.java_backend.map(|backend| match backend {
+            JavaBackendConfig::JNI => boltffi_bindgen::JavaBackend::JNI,
+            JavaBackendConfig::FFM => boltffi_bindgen::JavaBackend::FFM,
+        })
+    }
+
     pub fn android_kotlin_output(&self) -> PathBuf {
         self.targets
             .android
@@ -587,6 +652,63 @@ impl Config {
             .output
             .clone()
             .unwrap_or_else(|| self.targets.android.output.join("jniLibs"))
+    }
+
+    // ==================== Maven target accessors ====================
+
+    pub fn is_maven_enabled(&self) -> bool {
+        self.targets.maven.enabled
+    }
+
+    pub fn maven_package(&self) -> String {
+        self.targets
+            .maven
+            .package
+            .clone()
+            .unwrap_or_else(|| {
+                let normalized = self.package.name.replace('-', "_");
+                format!("com.example.{}", normalized)
+            })
+    }
+
+    pub fn maven_module_name(&self) -> String {
+        self.targets
+            .maven
+            .module_name
+            .clone()
+            .unwrap_or_else(|| self.kotlin_class_name())
+    }
+
+    pub fn maven_library_name(&self) -> Option<&str> {
+        self.targets.maven.library_name.as_deref()
+    }
+
+    pub fn maven_java_backend(&self) -> Option<boltffi_bindgen::JavaBackend> {
+        self.targets.maven.java_backend.map(|backend| match backend {
+            JavaBackendConfig::JNI => boltffi_bindgen::JavaBackend::JNI,
+            JavaBackendConfig::FFM => boltffi_bindgen::JavaBackend::FFM,
+        })
+    }
+
+    pub fn maven_java_maven_output(&self) -> PathBuf {
+        self.targets
+            .maven
+            .pack
+            .java_maven_output
+            .clone()
+            .unwrap_or_else(|| PathBuf::from("dist/java"))
+    }
+
+    /// Returns the list of Rust target triples to cross-compile and bundle,
+    /// or `None` if the host target should be used (no explicit `--target` flag).
+    pub fn maven_native_targets(&self) -> Option<&[String]> {
+        self.targets.maven.pack.native_targets.as_deref()
+    }
+
+    /// Whether to bundle the native library inside the Maven JAR resources.
+    /// Defaults to `true`.
+    pub fn maven_bundle_native(&self) -> bool {
+        self.targets.maven.pack.bundle_native.unwrap_or(true)
     }
 
     pub fn kotlin_class_name(&self) -> String {
